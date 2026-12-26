@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "engine": "fasth3image",
+  "capabilities": ["image.generate", "image.edit"]
+}
