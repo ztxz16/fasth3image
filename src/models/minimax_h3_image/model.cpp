@@ -1049,12 +1049,19 @@ Image Pipeline::generateImpl(const Options &o, Progress progress, Trace trace,
                 textEncoder_->setMemoryPool(memory_.pool);
                 textEncoder_->setHostMemoryBudget(memory_.host);
             }
+            // BF16 checkpoints include single-use AdaLN projections. Wait for
+            // a completed DiT + VAE pass so their actual resident allocation
+            // (rather than the full checkpoint size) determines the budget.
+            const bool quantized = !source_.quantizedWeights.empty();
+            const bool resident = transformer_->prepared() && decoder_ &&
+                                  rt_.dtype() == DType::BF16 && vaeRt_.dtype() == DType::BF16;
             size_t reserve = 0, quantizedBytes = 0;
-            if (!memory_.layerStreaming && !source_.quantizedWeights.empty()) {
+            if (!memory_.layerStreaming && (quantized || resident)) {
                 size_t rows = size_t(height / 32) * (width / 32);
                 for (const auto &image : references)
                     rows += size_t(image.height / 32) * (image.width / 32);
-                quantizedBytes = std::filesystem::file_size(source_.quantizedWeights);
+                if (quantized)
+                    quantizedBytes = std::filesystem::file_size(source_.quantizedWeights);
                 reserve = detail::textCacheReserve(quantizedBytes, rows, ids.size(), !references.empty());
             }
             if (reserve != textCacheReserve_) {
@@ -1068,8 +1075,8 @@ Image Pipeline::generateImpl(const Options &o, Progress progress, Trace trace,
                 // After a successful resident request, the DiT already counts
                 // against cudaMemGetInfo/the pool's live bytes. Reserve only
                 // future workspaces when rebuilding the cache for new inputs.
-                const size_t resident = transformer_->prepared() ? quantizedBytes : 0;
-                textEncoder_->cacheWeights(reserve - resident, size_t(48) << 30);
+                const size_t loaded = transformer_->prepared() ? quantizedBytes : 0;
+                textEncoder_->cacheWeights(reserve - loaded, size_t(48) << 30);
             }
             text = textEncoder_->encodeVisual(ids, visual, textProgress);
             textEncoder_->unload(reserve != 0);

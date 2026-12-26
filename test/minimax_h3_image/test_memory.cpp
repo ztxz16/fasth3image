@@ -65,7 +65,12 @@ int main() {
     try {
         using fastllm::minimax_h3_image::detail::textCacheReserve;
         auto normal = textCacheReserve(12 * GiB, 8192, 4096, true);
-        check(textCacheReserve(0, 8192, 4096, true) == 0, "unquantized single GPU must keep streaming");
+        check(textCacheReserve(0, 1024, 64, false) == 10 * GiB,
+              "resident BF16 DiT must leave workspace for staging layers and decode");
+        check(textCacheReserve(0, 8192, 4096, true) == 20 * GiB,
+              "reference editing must evict enough of the resident BF16 text cache");
+        check(textCacheReserve(0, 8193, 4097, false) == 12 * GiB,
+              "larger canvases and longer text must independently reduce the BF16 cache");
         check(normal >= 32 * GiB && normal < 60 * GiB, "ordinary edits must leave workspace headroom");
         check(textCacheReserve(12 * GiB, 4096, 64, false) < normal,
               "text-to-image may retain more weights than reference editing");
