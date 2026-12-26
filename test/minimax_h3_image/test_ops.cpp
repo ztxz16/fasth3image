@@ -1,6 +1,7 @@
 #include "models/minimax_h3_image/model.h"
 #include "models/minimax_h3_image/ops.h"
 #include <cuda_runtime.h>
+#include <cstdio>
 #include <algorithm>
 #include <cstring>
 #include <cmath>
@@ -268,11 +269,57 @@ static void checkVaeQkv() {
     }
 }
 
+// The host and GPU quotas each fit a single weight. Keep a live reference
+// across clear() so pointer equality cannot be caused by allocator reuse.
+static void checkTextCache() {
+    using namespace fastllm::nomas;
+    const std::string meta = R"({"hot":{"dtype":"BF16","shape":[1,2],"data_offsets":[0,4]},)"
+                             R"("cold":{"dtype":"BF16","shape":[1,2],"data_offsets":[4,8]}})";
+    const uint64_t length = meta.size();
+    const uint16_t values[] = {0x3f80, 0x4000, 0x4040, 0x4080};
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+    if (!file || !std::fwrite(&length, sizeof(length), 1, file.get()) ||
+        !std::fwrite(meta.data(), meta.size(), 1, file.get()) ||
+        !std::fwrite(values, sizeof(values), 1, file.get()) || std::fflush(file.get()))
+        throw std::runtime_error("failed to create cache fixture");
+    fastllm::nomas::Runtime rt(0, DType::BF16);
+    Weights weights(rt, "/proc/self/fd/" + std::to_string(fileno(file.get())));
+    auto quota = std::make_shared<HostMemoryBudget>(4);
+    weights.setHostMemoryBudget(quota);
+    weights.enableHostCache(4);
+    weights.get("hot");
+    rt.synchronize();
+    weights.clear();
+    if (!weights.enablePackedCache(0, 4))
+        throw std::runtime_error("failed to start cache fill");
+    weights.get("hot");
+    auto cold = weights.get("cold");
+    weights.clear(true);
+    weights.enablePackedCache(0, 4);
+    if (quota->used() != 4 || cold.data != weights.get("cold").data ||
+        rt.download(weights.get("hot")) != std::vector<float>{1, 2} ||
+        rt.download(cold) != std::vector<float>{3, 4})
+        throw std::runtime_error("GPU cache did not prioritize streamed BF16 weights");
+    weights.clear();
+    if (!weights.enablePackedCache(0, 8))
+        throw std::runtime_error("failed to resize device cache");
+    weights.get("hot");
+    weights.get("cold");
+    weights.clear(true);
+    if (!weights.enablePackedCache(0, 8))
+        throw std::runtime_error("spare capacity must permit a second fill");
+    auto hot = weights.get("hot");
+    weights.clear(true);
+    if (weights.enablePackedCache(0, 8) || hot.data != weights.get("hot").data)
+        throw std::runtime_error("second fill did not retain pinned weights");
+}
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
         return 77;
     try {
+        checkTextCache();
         checkVaeQkv();
         for (int rows : {1, 17, 513, 4106})
             checkModulation(rows);

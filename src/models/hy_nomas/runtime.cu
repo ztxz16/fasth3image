@@ -1212,6 +1212,7 @@ struct Weights::Impl {
     struct PackedCache {
         std::unordered_map<std::string,Tensor> tensors;
         size_t bytes=0,budget=0;
+        bool deferHost=false;
     };
     Runtime &rt; std::ifstream file; json11::Json header; uint64_t base=0,fileSize=0;
     std::shared_ptr<void> mapping;
@@ -1462,7 +1463,8 @@ const Tensor &Weights::get(const std::string &name) {
         if(pinned) i.host->upload(raw.data,source,raw.bytes());
         else copy(raw.data,source,raw.bytes(),cudaMemcpyHostToDevice);
     }
-    if(i.packed && dtype=="BF16" && !i.packed->tensors.count(name) && raw.bytes()<=i.packed->budget-i.packed->bytes) {
+    if(i.packed && dtype=="BF16" && raw.bytes()<=i.packed->budget-i.packed->bytes &&
+       !i.packed->tensors.count(name) && !(i.packed->deferHost && i.host && i.host->tensors.count(name))) {
         i.packed->tensors.emplace(name,raw);
         i.packed->bytes+=raw.bytes();
     }
@@ -1549,7 +1551,13 @@ void Weights::enablePackedCache(size_t reserveBytes) {
 }
 bool Weights::enablePackedCache(size_t reserveBytes, size_t maxBytes) {
     auto &i=*impl_;
-    if(i.packed) return false;
+    if(i.packed) {
+        // Once all uncached tensors have had a chance to fit, any remaining
+        // space may also hold pinned weights. Serialize this final fill.
+        if(!i.packed->deferHost) return false;
+        i.packed->deferHost=false;
+        return i.packed->bytes<i.packed->budget;
+    }
     i.rt.activate();
     size_t available=0,total=0; check(cudaMemGetInfo(&available,&total));
     if(activePool && activePool->maxBytes) {
@@ -1562,6 +1570,9 @@ bool Weights::enablePackedCache(size_t reserveBytes, size_t maxBytes) {
     }
     if(available<=reserveBytes) return false;
     i.packed=std::make_shared<Impl::PackedCache>();
+    // With a warm CPU cache, prioritize weights that still require file I/O
+    // and staging. Pinned weights already have a fast DMA path.
+    i.packed->deferHost=i.host && i.host->bytes;
     i.packed->budget=std::min(maxBytes ? maxBytes : available/2,available-reserveBytes);
     // A single budget is shared by every shard, including those already opened.
     for(auto &shard:i.shards) shard.second->impl_->packed=i.packed;
